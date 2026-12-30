@@ -319,6 +319,8 @@ pub struct CurlEntry {
 #[derive(Debug, Deserialize)]
 pub struct PluginEntry {
     pub name: String,
+    #[serde(default = "default_host")]
+    pub host: Host,
     pub description: Option<String>,
     pub source: Option<String>,
     /// Plain shell text run right after the plugin is sourced — e.g. a
@@ -484,6 +486,92 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
     parse(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
+struct EntryBlock {
+    name_line: String,
+    name_idx: usize,
+    start: usize,
+    end: usize,
+}
+
+fn locate_entry_block(lines: &[&str], section: &str, name: &str) -> Option<EntryBlock> {
+    let name_line = format!("name = \"{name}\"");
+    let mut from = 0;
+    while let Some(offset) = lines[from..].iter().position(|l| l.trim() == name_line) {
+        let name_idx = from + offset;
+        from = name_idx + 1;
+        let Some(start) = (0..name_idx)
+            .rev()
+            .find(|&i| lines[i].trim_start().starts_with("[["))
+        else {
+            continue;
+        };
+        if lines[start].trim() != section {
+            continue;
+        }
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with("[["))
+            .map_or(lines.len(), |off| start + 1 + off);
+        return Some(EntryBlock {
+            name_line,
+            name_idx,
+            start,
+            end,
+        });
+    }
+    None
+}
+
+/// Returns `true` if a `bpick = ...` line starts an array that is not closed
+/// on the same line (ignoring `]` inside quoted strings and trailing comments).
+fn is_multiline_bpick(trimmed: &str) -> bool {
+    let Some(rhs) = trimmed.strip_prefix("bpick").map(str::trim_start) else {
+        return false;
+    };
+    let Some(value) = rhs.strip_prefix('=').map(str::trim_start) else {
+        return false;
+    };
+    if !value.starts_with('[') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+            continue;
+        }
+        if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_basic = true,
+            '\'' => in_literal = true,
+            '#' => break,
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
 /// `toml::from_str` discards source spans, so this re-reads as text and
 /// marks the entry's `bpick` line git-diff style: `-` old value, `+` `replacement`.
 pub fn render_bpick_diff(
@@ -494,27 +582,18 @@ pub fn render_bpick_diff(
     let replacement = replacement.map(render_bpick_value);
     let text = fs::read_to_string(config_path).ok()?;
     let lines: Vec<&str> = text.lines().collect();
-    let name_line = format!("name = \"{name}\"");
+    let block = locate_entry_block(&lines, "[[repo]]", name)?;
 
-    let name_idx = lines.iter().position(|l| l.trim() == name_line)?;
-    let start = (0..name_idx)
-        .rev()
-        .find(|&i| lines[i].trim_start().starts_with("[["))?;
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with("[["))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-
-    let block: Vec<&str> = lines[start..end]
+    let body: Vec<&str> = lines[block.start..block.end]
         .iter()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
     let key_prefix = "bpick =";
-    let key_exists = block.iter().any(|l| l.starts_with(key_prefix));
+    let key_exists = body.iter().any(|l| l.starts_with(key_prefix));
 
     let mut out = Vec::new();
-    for &line in &block {
+    for &line in &body {
         if line.starts_with(key_prefix) {
             out.push(format!("- {line}"));
             if let Some(value) = &replacement {
@@ -523,7 +602,7 @@ pub fn render_bpick_diff(
         } else {
             out.push(format!("| {line}"));
             if !key_exists
-                && line == name_line
+                && line == block.name_line
                 && let Some(value) = &replacement
             {
                 out.push(format!("+ bpick = {value}"));
@@ -531,6 +610,68 @@ pub fn render_bpick_diff(
         }
     }
     Some(out.join("\n"))
+}
+
+/// Updates or inserts `bpick = ...` inside the `[[repo]]` block for `name`.
+/// Returns `Ok(false)` without modifying the file if the entry isn't found or
+/// already uses a multiline `bpick` value.
+pub fn write_bpick(
+    config_path: &Path,
+    name: &str,
+    replacement: &BpickSpec,
+) -> anyhow::Result<bool> {
+    let text = fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let Some(updated) = apply_bpick_edit(&text, name, replacement) else {
+        return Ok(false);
+    };
+    crate::lock::atomic_write(config_path, &updated)?;
+    Ok(true)
+}
+
+fn apply_bpick_edit(text: &str, name: &str, replacement: &BpickSpec) -> Option<String> {
+    let trailing_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let block = locate_entry_block(&lines, "[[repo]]", name)?;
+
+    let (idx, existing) = match lines[block.start..block.end]
+        .iter()
+        .position(|l| l.trim_start().starts_with("bpick ="))
+    {
+        Some(rel) => {
+            let idx = block.start + rel;
+            let trimmed = lines[idx].trim();
+            // Refuse to rewrite a multiline array so we can't leave dangling lines.
+            if is_multiline_bpick(trimmed) {
+                return None;
+            }
+            (idx, true)
+        }
+        None => (block.name_idx, false),
+    };
+    let line = lines[idx];
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let new_line = format!("{indent}bpick = {}", render_bpick_value(replacement));
+
+    let mut out = String::with_capacity(text.len() + new_line.len() + 1);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if existing && i == idx {
+            out.push_str(&new_line);
+        } else {
+            out.push_str(line);
+            if !existing && i == idx {
+                out.push('\n');
+                out.push_str(&new_line);
+            }
+        }
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// TOML as the config would spell it: one quoted string, or an array.
@@ -791,6 +932,59 @@ alias jl=\\\"just --list\\\"
         assert_eq!(
             cfg.curl[0].common.run.as_ref().unwrap().lines(),
             vec![r#"alias js="just""#, r#"alias jl="just --list""#]
+        );
+    }
+
+    #[test]
+    fn apply_bpick_edit_inserts_replaces_and_skips_multiline() {
+        let inserted = apply_bpick_edit(
+            "[[repo]]\nname = \"t8y2/dbx\"\n",
+            "t8y2/dbx",
+            &BpickSpec::Single("DBX_*_amd64.deb".to_string()),
+        )
+        .expect("should insert bpick");
+        assert_eq!(
+            inserted,
+            "[[repo]]\nname = \"t8y2/dbx\"\nbpick = \"DBX_*_amd64.deb\"\n"
+        );
+
+        let replaced = apply_bpick_edit(
+            "[[repo]]\nname = \"t8y2/dbx\"\nbpick = \"old.deb\"\n",
+            "t8y2/dbx",
+            &BpickSpec::list(&["DBX_*_amd64.deb", "!*beta*"]),
+        )
+        .expect("should replace single-line bpick");
+        assert_eq!(
+            replaced,
+            "[[repo]]\nname = \"t8y2/dbx\"\nbpick = [\"DBX_*_amd64.deb\", \"!*beta*\"]\n"
+        );
+
+        let skipped = apply_bpick_edit(
+            "[[repo]]\nname = \"t8y2/dbx\"\nbpick = [\n  \"a\",\n]\n",
+            "t8y2/dbx",
+            &BpickSpec::Single("DBX_*_amd64.deb".to_string()),
+        );
+        assert!(skipped.is_none(), "multiline bpick must not be rewritten");
+
+        let skipped_bracket = apply_bpick_edit(
+            "[[repo]]\nname = \"t8y2/dbx\"\nbpick = [\"foo[0]\",\n  \"bar\",\n]\n",
+            "t8y2/dbx",
+            &BpickSpec::Single("DBX_*_amd64.deb".to_string()),
+        );
+        assert!(
+            skipped_bracket.is_none(),
+            "multiline bpick with `]` in a quoted element must not be rewritten"
+        );
+
+        let targeted_repo = apply_bpick_edit(
+            "[[git]]\nname = \"t8y2/dbx\"\n\n[[repo]]\nname = \"t8y2/dbx\"\n",
+            "t8y2/dbx",
+            &BpickSpec::Single("DBX_*_amd64.deb".to_string()),
+        )
+        .expect("should edit [[repo]] block");
+        assert_eq!(
+            targeted_repo,
+            "[[git]]\nname = \"t8y2/dbx\"\n\n[[repo]]\nname = \"t8y2/dbx\"\nbpick = \"DBX_*_amd64.deb\"\n"
         );
     }
 }

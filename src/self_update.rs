@@ -9,6 +9,7 @@ use std::process::Command;
 
 use anyhow::{Context, anyhow, bail};
 
+use crate::USER_AGENT;
 use crate::lock::{Lock, atomic_write};
 use crate::paths::Layout;
 use crate::sources;
@@ -83,7 +84,7 @@ fn version_tuple(tag: &str) -> (u64, u64, u64) {
 fn latest_tag() -> anyhow::Result<String> {
     let url = format!("{RELEASES_URL}/latest");
     let response = ureq::get(&url)
-        .header("User-Agent", sources::USER_AGENT)
+        .header("User-Agent", USER_AGENT)
         .config()
         .max_redirects(0)
         .build()
@@ -107,7 +108,7 @@ fn tag_from_location(location: &str) -> Option<&str> {
 /// cargo-dist publishes `<asset>.sha256` as `<hex> *<asset>`.
 fn fetch_digest(url: &str) -> anyhow::Result<String> {
     let text = ureq::get(url)
-        .header("User-Agent", sources::USER_AGENT)
+        .header("User-Agent", USER_AGENT)
         .call()
         .with_context(|| format!("failed to fetch {url}"))?
         .body_mut()
@@ -128,7 +129,7 @@ fn parse_sha256_file(text: &str) -> Option<&str> {
 /// (or an empty one) is refused rather than persisted.
 fn fetch_bootstrap() -> anyhow::Result<String> {
     let mut response = ureq::get(BOOTSTRAP_URL)
-        .header("User-Agent", sources::USER_AGENT)
+        .header("User-Agent", USER_AGENT)
         .call()
         .with_context(|| format!("failed to fetch {BOOTSTRAP_URL}"))?;
     // None for chunked and transparently decompressed bodies — when
@@ -153,6 +154,33 @@ fn fetch_bootstrap() -> anyhow::Result<String> {
     Ok(text)
 }
 
+struct VersionCheck {
+    live: std::path::PathBuf,
+    from: String,
+    tag: String,
+}
+
+fn check_latest(layout: &Layout) -> anyhow::Result<VersionCheck> {
+    let tag = latest_tag().context("failed to resolve the latest rig release")?;
+    let live = layout.prefix_bin_dir.join("rig");
+    let from = installed_version(&live).unwrap_or_else(local_version);
+    Ok(VersionCheck { live, from, tag })
+}
+
+fn is_newer(from: &str, tag: &str) -> bool {
+    version_tuple(tag) > version_tuple(from)
+}
+
+/// Read-only check for a newer `rig` release; returns `Some((from, to))`
+/// when an upgrade is available, or `None` when unsupported or current.
+pub fn check_available(layout: &Layout) -> anyhow::Result<Option<(String, String)>> {
+    if SELF_TARGET.is_none() {
+        return Ok(None);
+    }
+    let VersionCheck { from, tag, .. } = check_latest(layout)?;
+    Ok(is_newer(&from, &tag).then_some((from, tag)))
+}
+
 /// Replaces `~/.local/bin/rig` with the freshly downloaded build, then
 /// refreshes the bootstrap. The bootstrap is refreshed only on a real
 /// update — never on a no-op `--self` — so a stale fetched `rig.zsh`
@@ -163,12 +191,10 @@ pub fn update_self(force: bool, layout: &Layout, lock: &mut Lock) -> anyhow::Res
         bail!("rig publishes no release build for this platform — upgrade rig manually");
     };
 
-    let tag = latest_tag().context("failed to resolve the latest rig release")?;
-    let live = layout.prefix_bin_dir.join("rig");
-    let from = installed_version(&live).unwrap_or_else(local_version);
+    let VersionCheck { live, from, tag } = check_latest(layout)?;
     // An installed build newer than the latest release (e.g. cargo-installed
     // master) must never be downgraded by `--self`.
-    if !force && version_tuple(&from) >= version_tuple(&tag) {
+    if !force && !is_newer(&from, &tag) {
         return Ok(Outcome::UpToDate { version: from });
     }
 

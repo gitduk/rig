@@ -21,9 +21,9 @@ use crate::output::progress;
 use crate::paths::Layout;
 
 use super::{
-    Phase, USER_AGENT, apply_env, collect_completions, resolve_declared_bins, run_child, run_setup,
-    tool_key,
+    Phase, apply_env, collect_completions, resolve_declared_bins, run_child, run_setup, tool_key,
 };
+use crate::USER_AGENT;
 
 pub fn install(entry: &CurlEntry, layout: &Layout, phase: Phase) -> anyhow::Result<ToolLock> {
     let tool = tool_key(&entry.name);
@@ -98,6 +98,7 @@ pub fn install(entry: &CurlEntry, layout: &Layout, phase: Phase) -> anyhow::Resu
         pkg: Some(work_dir.display().to_string()),
         manager: None,
         root: None,
+        apt_package: None,
         eval_cacheable,
         eval_cached_output,
         eval_evidence,

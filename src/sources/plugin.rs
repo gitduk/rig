@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::bail;
 use time::OffsetDateTime;
 
-use crate::config::{Host, PluginEntry};
+use crate::config::PluginEntry;
 use crate::lock::ToolLock;
 use crate::output::progress;
 use crate::paths::Layout;
@@ -27,7 +27,7 @@ pub fn install(entry: &PluginEntry, layout: &Layout) -> anyhow::Result<ToolLock>
         tool_key(&entry.name),
         entry.name
     );
-    let url = super::git::clone_url(Host::Github, &entry.name);
+    let url = super::git::clone_url(entry.host, &entry.name);
     run_child(
         Command::new("git")
             .args(["clone", "--quiet", &url])
@@ -38,12 +38,18 @@ pub fn install(entry: &PluginEntry, layout: &Layout) -> anyhow::Result<ToolLock>
 }
 
 pub fn update(entry: &PluginEntry, layout: &Layout) -> anyhow::Result<ToolLock> {
-    let dest = layout.plugins_dir.join(tool_key(&entry.name));
-    progress!(
-        "{}: updating via git pull ({})",
-        tool_key(&entry.name),
-        entry.name
-    );
+    let key = tool_key(&entry.name);
+    let dest = layout.plugins_dir.join(key);
+    let expected_url = super::git::clone_url(entry.host, &entry.name);
+    if let Some(origin_url) = git_origin_url(&dest)
+        && normalize_git_url(&origin_url) != normalize_git_url(&expected_url)
+    {
+        bail!(
+            "{key}: origin is {origin_url}, but config expects {expected_url} — \
+             run `rig remove {key} && rig sync` to switch hosts"
+        );
+    }
+    progress!("{key}: updating via git pull ({})", entry.name);
     run_child(
         Command::new("git")
             .args(["pull", "--quiet"])
@@ -53,9 +59,27 @@ pub fn update(entry: &PluginEntry, layout: &Layout) -> anyhow::Result<ToolLock> 
     build_lock(entry, &dest)
 }
 
+fn git_origin_url(repo_dir: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(repo_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!url.is_empty()).then_some(url)
+}
+
+fn normalize_git_url(url: &str) -> &str {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.strip_suffix(".git").unwrap_or(trimmed)
+}
+
 /// The upstream HEAD a `git pull` would land, without touching the clone.
 pub fn remote_head_commit(entry: &PluginEntry) -> anyhow::Result<String> {
-    super::git::remote_head_commit(Host::Github, &entry.name)
+    super::git::remote_head_commit(entry.host, &entry.name)
 }
 
 /// Reads an already-cloned plugin's current commit into a `ToolLock`
@@ -78,6 +102,7 @@ fn build_lock(entry: &PluginEntry, dest: &Path) -> anyhow::Result<ToolLock> {
         pkg: Some(dest.display().to_string()),
         manager: None,
         root: None,
+        apt_package: None,
         eval_cacheable: None,
         eval_cached_output: None,
         eval_evidence: Vec::new(),
@@ -92,10 +117,23 @@ mod tests {
     fn autosuggestions_entry() -> PluginEntry {
         PluginEntry {
             name: "zsh-users/zsh-autosuggestions".to_string(),
+            host: crate::config::Host::Github,
             description: None,
             source: Some("zsh-autosuggestions.zsh".to_string()),
             run: None,
         }
+    }
+
+    #[test]
+    fn normalize_git_url_ignores_dot_git_and_trailing_slash() {
+        assert_eq!(
+            normalize_git_url("https://codeberg.org/user/plug.git"),
+            normalize_git_url("https://codeberg.org/user/plug/")
+        );
+        assert_ne!(
+            normalize_git_url("https://github.com/user/plug.git"),
+            normalize_git_url("https://codeberg.org/user/plug.git")
+        );
     }
 
     #[test]

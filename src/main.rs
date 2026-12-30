@@ -13,6 +13,9 @@ mod sources;
 mod update;
 mod version;
 
+/// Shared HTTP client identity across version checks, downloads, and self-update.
+pub const USER_AGENT: &str = concat!("rig/", env!("CARGO_PKG_VERSION"));
+
 fn main() -> std::process::ExitCode {
     cli::run()
 }

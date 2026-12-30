@@ -55,6 +55,9 @@ pub enum Outcome {
     },
     /// `rig sync --force` on a tool with no `eval` configured.
     NoEval,
+    /// Blanket run only: `[[curl]]` has no version check and is only rerun
+    /// when named explicitly (`rig update <tool>`).
+    SkippedCurl,
     /// Blanket run only: configured but absent from `rig.lock` — maybe
     /// installed by other means, so it's skipped rather than failed.
     NotInstalled,
@@ -142,35 +145,46 @@ pub fn update_all(
     // A blanket run can't tell "never installed" from "installed outside
     // rig", so neither is a failure; named tools still error. An untracked
     // plugin clone still goes through, for its `rig sync` hint.
-    let tracked = |e: &ResolvedEntry<'_>| {
-        let key = e.key();
-        lock.tool.contains_key(&key)
-            || (matches!(e, ResolvedEntry::Plugin(_)) && layout.plugins_dir.join(&key).exists())
+    let tracked = |e: &ResolvedEntry<'_>, key: &str| {
+        lock.tool.contains_key(key)
+            || (matches!(e, ResolvedEntry::Plugin(_)) && layout.plugins_dir.join(key).exists())
     };
     // Collect (key, full name): the key feeds the report, but `resolve_tool`
     // also matches declared bin names, so a key can hit a different entry
     // whose `bin` shares it — only the full name is unambiguous.
     // apt's sudo prompt needs the terminal, so apt targets run first, one
     // at a time and streaming; everything else goes to the parallel pool.
-    let (serial, parallel): (Vec<_>, Vec<_>) = config::all_entries(config)
-        .into_iter()
-        .filter(|e| {
-            wanted(&e.key()) && !(blanket && !checking && matches!(e, ResolvedEntry::Curl(_)))
-        })
-        .filter(|e| {
-            let skip = blanket && !tracked(e);
-            if skip {
+    let mut serial = Vec::new();
+    let mut parallel = Vec::new();
+    for e in config::all_entries(config) {
+        let key = e.key();
+        if !wanted(&key) {
+            continue;
+        }
+        if blanket {
+            let skip = if matches!(mode, Mode::Update { .. }) && matches!(e, ResolvedEntry::Curl(_))
+            {
+                Some(Outcome::SkippedCurl)
+            } else if !tracked(&e, &key) {
+                Some(Outcome::NotInstalled)
+            } else {
+                None
+            };
+            if let Some(outcome) = skip {
                 reports.push(Report {
-                    tool: e.key(),
-                    outcome: Ok(Outcome::NotInstalled),
+                    tool: key,
+                    outcome: Ok(outcome),
                 });
+                continue;
             }
-            !skip
-        })
-        .partition(|e| e.needs_terminal() && !checking);
-    let as_target = |e: ResolvedEntry<'_>| (e.key(), e.name().to_string());
-    let serial: Vec<(String, String)> = serial.into_iter().map(as_target).collect();
-    let parallel: Vec<(String, String)> = parallel.into_iter().map(as_target).collect();
+        }
+        let target = (key, e.name().to_string());
+        if e.needs_terminal() && !checking {
+            serial.push(target);
+        } else {
+            parallel.push(target);
+        }
+    }
     let workers = config.settings.parallel as usize;
 
     // Workers only read shared state, so the version check and reinstall
@@ -462,6 +476,20 @@ fn update_node(
             .as_deref()
             .ok_or_else(|| anyhow!("{key}'s rig.lock entry has no recorded manager"))?,
     )?;
+    let configured = match entry.manager {
+        crate::config::NodeManager::Auto => None,
+        crate::config::NodeManager::Bun => Some("bun"),
+        crate::config::NodeManager::Npm => Some("npm"),
+    };
+    let recorded = manager.binary_name();
+    if let Some(configured) = configured
+        && configured != recorded
+    {
+        crate::output::warning!(
+            "{key}: warning: config specifies manager = \"{configured}\", but rig.lock recorded \
+             \"{recorded}\" — keeping \"{recorded}\"; run `rig remove {key} && rig install {key}` to switch"
+        );
+    }
 
     let new_lock = sources::node::install_with_manager(
         entry,
@@ -597,6 +625,7 @@ mod tests {
     fn autosuggestions_entry() -> PluginEntry {
         PluginEntry {
             name: "zsh-users/zsh-autosuggestions".to_string(),
+            host: Host::Github,
             description: None,
             source: Some("zsh-autosuggestions.zsh".to_string()),
             run: None,
@@ -615,8 +644,8 @@ mod tests {
         });
         let mut lock = Lock::default();
 
-        // Unfiltered: curl is excluded, so nothing runs (the url above must
-        // never be fetched) and nothing reports.
+        // Unfiltered: curl is excluded (the url above must never be fetched)
+        // and recorded as SkippedCurl so the tally surfaces it.
         let reports = update_all(
             &config,
             &mut lock,
@@ -626,7 +655,12 @@ mod tests {
             false,
             |_| {},
         );
-        assert!(reports.is_empty());
+        assert_eq!(reports.len(), 1);
+        assert!(
+            matches!(reports[0].outcome, Ok(Outcome::SkippedCurl)),
+            "{:?}",
+            reports[0].outcome
+        );
     }
 
     #[test]

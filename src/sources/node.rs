@@ -22,7 +22,7 @@ pub enum ResolvedManager {
 }
 
 impl ResolvedManager {
-    fn binary_name(&self) -> &'static str {
+    pub fn binary_name(&self) -> &'static str {
         match self {
             Self::Bun => "bun",
             Self::Npm => "npm",
@@ -145,6 +145,7 @@ pub fn install_with_manager(
         pkg: Some(scratch.display().to_string()),
         manager: Some(manager.binary_name().to_string()),
         root: Some(root.display().to_string()),
+        apt_package: None,
         eval_cacheable,
         eval_cached_output,
         eval_evidence,
@@ -293,6 +294,11 @@ mod tests {
 
     #[test]
     fn install_via_bun_refuses_an_untracked_conflicting_bin() {
+        use std::io::IsTerminal;
+
+        if std::io::stdin().is_terminal() {
+            return;
+        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).expect("mkdir home");

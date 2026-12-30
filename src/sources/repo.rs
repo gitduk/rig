@@ -1,9 +1,11 @@
 //! `[[repo]]` install flow — GitHub/Codeberg release binaries.
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use time::OffsetDateTime;
 
 use crate::config::{self, BpickSpec, RepoEntry};
@@ -13,8 +15,8 @@ use crate::paths::Layout;
 use crate::version::github::{self, Asset};
 
 use super::{
-    AssetPick, Phase, bpick_selects, collect_artifacts, download, extract, finalize_partial,
-    pick_ambiguous, run_setup, select_asset, tool_key,
+    AssetPick, Phase, apply_env, bpick_selects, collect_artifacts, download, extract,
+    finalize_partial, run_setup, select_asset, tool_key,
 };
 
 /// Resolves the release `install` takes, with the context every caller wants.
@@ -64,22 +66,38 @@ pub fn install(
             return Err(anyhow!(body).context(headline));
         }
         AssetPick::Ambiguous(matches) => {
-            let asset = pick_ambiguous(tool, &matches, entry.bpick.is_some())?;
+            let _prompt_guard = super::exec::lock_prompt();
+            let _counter_guard = crate::output::pause_counter();
+            let asset =
+                super::asset::pick_ambiguous_unlocked(tool, &matches, entry.bpick.is_some())?;
             suggest_narrowed_bpick(tool, &release.assets, asset, entry, layout, &release.tag);
             asset
         }
     };
 
+    let install_deb = is_deb_asset(&asset.name, entry.extract);
+
     progress!("{tool}: asset {}", asset.name);
-    let cache_path = layout.cache_dir.join(&asset.name);
-    download(
+    let cache_dir = layout.cache_dir.join(tool);
+    let cache_path = cache_dir.join(&asset.name);
+    if let Err(e) = download(
         tool,
         &asset.url,
         &cache_path,
         Some(asset.size),
         asset.digest.as_deref(),
-    )
-    .with_context(|| format!("failed to download {}", asset.name))?;
+    ) {
+        fs::remove_file(&cache_path).ok();
+        fs::remove_dir(&cache_dir).ok();
+        return Err(e).with_context(|| format!("failed to download {}", asset.name));
+    }
+
+    if install_deb {
+        let result = install_via_apt(entry, asset, &cache_path, layout, lock, phase, release);
+        fs::remove_file(&cache_path).ok();
+        fs::remove_dir(&cache_dir).ok();
+        return result;
+    }
 
     let tool_dir = layout.tool_pkg_dir(tool);
     let final_dir = layout.pkg_dir(tool, &release.tag);
@@ -87,6 +105,7 @@ pub fn install(
     let extracted = extract(&cache_path, &partial_dir, entry.extract);
     // `download` never reuses a cached archive, so it's dead weight now.
     fs::remove_file(&cache_path).ok();
+    fs::remove_dir(&cache_dir).ok();
     extracted.with_context(|| format!("failed to extract {}", asset.name))?;
 
     if let Some(setup) = &entry.common.setup {
@@ -140,10 +159,155 @@ pub fn install(
         pkg: Some(final_dir.display().to_string()),
         manager: None,
         root: None,
+        apt_package: None,
         eval_cacheable,
         eval_cached_output,
         eval_evidence,
     })
+}
+
+/// `.deb` release assets install via `apt` automatically unless `extract = false`.
+fn is_deb_asset(asset_name: &str, extract_flag: Option<bool>) -> bool {
+    extract_flag != Some(false) && asset_name.to_ascii_lowercase().ends_with(".deb")
+}
+
+/// Installs a downloaded `.deb` release asset via `sudo apt-get install -y`
+/// so dpkg resolves `Depends`, runs maintainer scripts, and registers desktop
+/// integration. Records `apt_package` so `rig remove` calls `apt-get remove`.
+fn install_via_apt(
+    entry: &RepoEntry,
+    asset: &Asset,
+    cache_path: &Path,
+    layout: &Layout,
+    lock: &Lock,
+    phase: Phase,
+    release: &github::Release,
+) -> anyhow::Result<ToolLock> {
+    let tool = tool_key(&entry.name);
+    if matches!(phase, Phase::Install) {
+        warning!(
+            "{tool}: warning: installing .deb via `sudo apt-get install` — \
+             `rig remove` will run `apt-get remove` to undo"
+        );
+    }
+    let package = read_deb_package(cache_path)
+        .with_context(|| format!("failed to read package name from {}", asset.name))?;
+    // Serialize `sudo apt-get` calls across parallel workers (prevents dpkg
+    // lock collisions and keeps sudo prompts from interleaving with counter redraws).
+    {
+        let _prompt_guard = super::exec::lock_prompt();
+        let _counter_guard = crate::output::pause_counter();
+        let mut command = Command::new("sudo");
+        command.args(["apt-get", "install", "-y"]).arg(cache_path);
+        apply_env(&mut command, &entry.common.env)?;
+        super::exec::run_child_in(
+            &mut command,
+            &format!("`sudo apt-get install -y {}`", asset.name),
+            true,
+        )?;
+    }
+
+    // When switching from extracted mode to apt, temporarily move old
+    // rig-owned symlinks aside so they don't shadow the system package during
+    // `resolve_apt_bins`; delete them only after `finalize_apt_install`
+    // succeeds, and restore them on failure.
+    let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    if let Some(prev) = lock.tool.get(tool)
+        && prev.apt_package.is_none()
+    {
+        for raw in prev.bins.iter().chain(&prev.completions) {
+            let path = Path::new(raw);
+            if crate::remove::is_owned_symlink(path, layout) {
+                let mut backup_name = path.file_name().unwrap_or_default().to_os_string();
+                backup_name.push(format!(".rig-bak-{}", std::process::id()));
+                let backup = path.with_file_name(backup_name);
+                if fs::rename(path, &backup).is_ok() {
+                    stashed.push((path.to_path_buf(), backup));
+                }
+            }
+        }
+    }
+
+    let result = super::apt::finalize_apt_install(
+        tool,
+        &entry.common,
+        layout,
+        phase,
+        super::apt::AptLockSpec {
+            version: release.tag.clone(),
+            source: format!("{}:{}", entry.host.prefix(), entry.name),
+            apt_package: package.clone(),
+            install_desc: &format!("installing {} via apt", asset.name),
+        },
+    );
+    let mut tool_lock = match result {
+        Ok(lock) => {
+            for (_, backup) in stashed {
+                fs::remove_file(backup).ok();
+            }
+            lock
+        }
+        Err(err) => {
+            for (orig, backup) in stashed {
+                fs::rename(backup, orig).ok();
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "package `{package}` was already installed via apt — remove it manually \
+                     or rerun after fixing the error above"
+                )
+            });
+        }
+    };
+    tool_lock.asset = Some(asset.name.clone());
+    tool_lock.size = Some(asset.size);
+    Ok(tool_lock)
+}
+
+fn is_valid_deb_package_name(name: &str) -> bool {
+    let (pkg, arch) = match name.split_once(':') {
+        Some((p, a)) => (p, Some(a)),
+        None => (name, None),
+    };
+    let pkg_ok = pkg.len() >= 2
+        && (pkg.as_bytes()[0].is_ascii_lowercase() || pkg.as_bytes()[0].is_ascii_digit())
+        && pkg.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+        });
+    let arch_ok = arch.is_none_or(|a| {
+        !a.is_empty()
+            && a.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    pkg_ok && arch_ok
+}
+
+fn read_deb_package(archive: &Path) -> anyhow::Result<String> {
+    let output = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(archive)
+        .arg("Package")
+        .output()
+        .with_context(|| format!("failed to run `dpkg-deb -f {} Package`", archive.display()))?;
+    if !output.status.success() {
+        bail!(
+            "`dpkg-deb -f {} Package` failed ({}): {}",
+            archive.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let package = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if package.is_empty() {
+        bail!("{} declares no Package field", archive.display());
+    }
+    if !is_valid_deb_package_name(&package) {
+        bail!(
+            "{} declares invalid Debian package name `{package}`",
+            archive.display()
+        );
+    }
+    Ok(package)
 }
 
 /// Adopt a raw binary left by the bootstrap snippet; a real symlink here
@@ -166,7 +330,7 @@ fn no_match_body(
     relevant: &[&Asset],
     all: &[Asset],
 ) -> String {
-    if let Some(value) = suggest_bpick(relevant, version)
+    if let Some(value) = suggest_bpick(relevant, version, entry.extract)
         && let Some(diff) = config::render_bpick_diff(
             &layout.config_path,
             &entry.name,
@@ -203,7 +367,7 @@ fn suggest_narrowed_bpick(
     layout: &Layout,
     tag: &str,
 ) {
-    let Some(suggested) = suggest_narrowing(assets, asset, tag) else {
+    let Some(suggested) = suggest_narrowing(assets, asset, tag, entry.extract) else {
         warning!(
             "{tool}: no `bpick` can single out {} in this release — you'll be asked again next release",
             asset.name
@@ -226,13 +390,45 @@ fn suggest_narrowed_bpick(
             "{tool}: picked {} — set `bpick` to skip this prompt next time\n{diff}",
             asset.name
         );
+        offer_write_bpick(tool, &entry.name, &layout.config_path, &suggested);
+    }
+}
+
+/// Offers to persist the suggested `bpick` into `~/.rig.toml` after an
+/// interactive asset choice so the user doesn't have to copy the diff by hand.
+/// Caller holds `exec::lock_prompt()` across the diff print and this prompt.
+fn offer_write_bpick(tool: &str, name: &str, config_path: &Path, suggested: &BpickSpec) {
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let Ok(line) = crate::output::prompt(&format!(
+        "{tool}: write this `bpick` to {}? [y/N] ",
+        config_path.display()
+    )) else {
+        return;
+    };
+    if !super::artifacts::answer_is_yes(&line) {
+        return;
+    }
+    match config::write_bpick(config_path, name, suggested) {
+        Ok(true) => warning!("{tool}: updated `bpick` in {}", config_path.display()),
+        Ok(false) => warning!(
+            "{tool}: could not update {} automatically — apply the diff above manually",
+            config_path.display()
+        ),
+        Err(e) => warning!("{tool}: failed to update {}: {e}", config_path.display()),
     }
 }
 
 /// Settles `asset` next release: the plain glob when it already singles the
 /// asset out, else that glob plus one `!` exclusion per sibling it catches.
-fn suggest_narrowing(assets: &[Asset], asset: &Asset, tag: &str) -> Option<BpickSpec> {
-    let glob = suggest_bpick(std::slice::from_ref(&asset), tag)?;
+fn suggest_narrowing(
+    assets: &[Asset],
+    asset: &Asset,
+    tag: &str,
+    extract_flag: Option<bool>,
+) -> Option<BpickSpec> {
+    let glob = suggest_bpick(std::slice::from_ref(&asset), tag, extract_flag)?;
     let plain = BpickSpec::Single(glob.clone());
     if narrows_to(&plain, assets, asset) {
         return Some(plain);
@@ -271,14 +467,19 @@ fn narrows_to(spec: &BpickSpec, assets: &[Asset], asset: &Asset) -> bool {
 
 /// `foo-15.2.0-linux.tar.gz` -> `foo-*-linux.tar.gz`, so the fix survives
 /// future releases instead of pinning this exact version.
-fn suggest_bpick(relevant: &[&Asset], version: &str) -> Option<String> {
+fn suggest_bpick(relevant: &[&Asset], version: &str, extract_flag: Option<bool>) -> Option<String> {
     // Tags are often `v`-prefixed while asset names carry the bare version.
     let version = version.strip_prefix('v').unwrap_or(version);
     let extractable = |name: &str| {
-        name.ends_with(".tar.gz")
-            || name.ends_with(".tgz")
-            || name.ends_with(".zip")
-            || name.ends_with(".deb")
+        if extract_flag == Some(false) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".zip")
+            || lower.ends_with(".deb")
+            || lower.ends_with(".appimage")
     };
     let candidate = relevant.iter().find(|a| extractable(&a.name))?;
     candidate
@@ -361,10 +562,28 @@ mod tests {
         let refs: Vec<&Asset> = assets.iter().collect();
 
         assert_eq!(
-            suggest_bpick(&refs, "v0.6.68").as_deref(),
+            suggest_bpick(&refs, "v0.6.68", None).as_deref(),
             Some("DBX_*_amd64.deb")
         );
-        assert_eq!(suggest_bpick(&refs, "v0.6.69"), None);
+        assert_eq!(suggest_bpick(&refs, "v0.6.69", None), None);
+    }
+
+    #[test]
+    fn suggest_bpick_supports_appimage_and_raw_binaries() {
+        let appimage = [test_asset("Obsidian-1.15.1.AppImage")];
+        let appimage_refs: Vec<&Asset> = appimage.iter().collect();
+        assert_eq!(
+            suggest_bpick(&appimage_refs, "v1.15.1", None).as_deref(),
+            Some("Obsidian-*.AppImage")
+        );
+
+        let raw = [test_asset("mytool-1.2.3-linux-amd64")];
+        let raw_refs: Vec<&Asset> = raw.iter().collect();
+        assert_eq!(suggest_bpick(&raw_refs, "1.2.3", None), None);
+        assert_eq!(
+            suggest_bpick(&raw_refs, "1.2.3", Some(false)).as_deref(),
+            Some("mytool-*-linux-amd64")
+        );
     }
 
     #[test]
@@ -424,7 +643,7 @@ mod tests {
             test_asset("DBX_0.6.68-beta.20261107.4_amd64.deb"),
         ];
 
-        let suggested = suggest_narrowing(&assets, &assets[0], "v0.6.68")
+        let suggested = suggest_narrowing(&assets, &assets[0], "v0.6.68", None)
             .expect("a glob plus an exclusion settles it");
         assert_eq!(suggested.patterns(), ["DBX_*_amd64.deb", "!*beta*"]);
     }
@@ -433,7 +652,28 @@ mod tests {
     fn suggest_narrowing_gives_up_when_a_sibling_shares_every_word() {
         let assets = [test_asset("tool-1.0.zip"), test_asset("tool-2.0.zip")];
 
-        assert!(suggest_narrowing(&assets, &assets[0], "v1.0").is_none());
+        assert!(suggest_narrowing(&assets, &assets[0], "v1.0", None).is_none());
+    }
+
+    #[test]
+    fn is_deb_asset_detects_deb_unless_extract_is_false() {
+        assert!(is_deb_asset("DBX_0.6.68_amd64.deb", None));
+        assert!(is_deb_asset("DBX_0.6.68_amd64.DEB", Some(true)));
+        assert!(!is_deb_asset("DBX_0.6.68_amd64.deb", Some(false)));
+        assert!(!is_deb_asset("delta-0.18.2.tar.gz", None));
+    }
+
+    #[test]
+    fn is_valid_deb_package_name_enforces_debian_policy() {
+        assert!(is_valid_deb_package_name("dbx"));
+        assert!(is_valid_deb_package_name("git-delta+1.0"));
+        assert!(is_valid_deb_package_name("foo:amd64"));
+        assert!(!is_valid_deb_package_name(""));
+        assert!(!is_valid_deb_package_name("a"));
+        assert!(!is_valid_deb_package_name("-rf"));
+        assert!(!is_valid_deb_package_name("BadName"));
+        assert!(!is_valid_deb_package_name("foo:AMD64"));
+        assert!(!is_valid_deb_package_name("foo;id"));
     }
 
     #[test]

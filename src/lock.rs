@@ -46,6 +46,10 @@ pub struct ToolLock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
 
+    // apt-backed install ([[apt]] or a [[repo]] `.deb` release asset)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apt_package: Option<String>,
+
     // Eval cacheability verdict, re-probed on every update.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eval_cacheable: Option<bool>,
@@ -81,6 +85,7 @@ pub fn test_tool_lock() -> ToolLock {
         pkg: None,
         manager: None,
         root: None,
+        apt_package: None,
         eval_cacheable: None,
         eval_cached_output: None,
         eval_evidence: Vec::new(),
@@ -245,6 +250,7 @@ mod tests {
                 pkg: Some("~/.local/share/rig/pkg/delta/0.18.2".to_string()),
                 manager: None,
                 root: None,
+                apt_package: None,
                 eval_cacheable: None,
                 eval_cached_output: None,
                 eval_evidence: Vec::new(),
@@ -263,6 +269,7 @@ mod tests {
                 pkg: None,
                 manager: Some("bun".to_string()),
                 root: Some("~/.local/install/global/node_modules/@openai/codex".to_string()),
+                apt_package: None,
                 eval_cacheable: None,
                 eval_cached_output: None,
                 eval_evidence: Vec::new(),
@@ -424,6 +431,7 @@ mod tests {
                 pkg: None,
                 manager: None,
                 root: None,
+                apt_package: None,
                 eval_cacheable: None,
                 eval_cached_output: None,
                 eval_evidence: Vec::new(),

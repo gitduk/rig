@@ -111,9 +111,9 @@ run = "_zsh_autosuggest_start"
 | `[[git]]` | Clones, runs `setup` (build), symlinks bins | git HEAD |
 | `[[cargo]]` | `cargo install` | crates.io |
 | `[[node]]` | `bun add -g` / `npm i -g` (`manager = auto` probes bun first) | npm registry |
-| `[[apt]]` | `apt-get install`; rig records the dpkg-reported version and where the bin landed | no pre-check — `rig update` reruns `apt-get install`, reports up to date when the version didn't change |
-| `[[curl]]` | Fetches `url` and runs it as a script | none — skipped by blanket `rig update`; reruns only when named explicitly (`rig update <tool>`) |
-| `[[plugin]]` | Clones to `~/.local/share/rig/plugins/`; zsh `source`s `source` and runs `run` right after | git pull |
+| `[[apt]]` | `apt-get install`; rig records the dpkg-reported version and where the bin landed | apt candidate version — `rig update` skips `sudo` when the candidate matches |
+| `[[curl]]` | Fetches `url` and runs it as a script | none — skipped (and tallied) by blanket `rig update`; reruns only when named explicitly (`rig update <tool>`) |
+| `[[plugin]]` | Clones to `~/.local/share/rig/plugins/` (supports `host = "github"` / `"codeberg"`); zsh `source`s `source` and runs `run` right after | git pull |
 
 `bpick` takes one glob or a list, and a list is a filter: every plain glob
 must match the asset name and every `!`-prefixed glob must miss. That is how
@@ -127,7 +127,13 @@ that itself starts with `!` cannot be targeted.
 
 `[[repo]]`, `[[git]]`, `[[cargo]]`, `[[node]]`, `[[apt]]`, and `[[curl]]`
 share these fields (plus their own: `host`/`bpick`/`extract` on `[[repo]]`,
-`manager` on `[[node]]`, `url` on `[[curl]]`):
+`host` on `[[plugin]]`, `manager` on `[[node]]`, `url` on `[[curl]]`):
+
+When a `[[repo]]` release asset ends in `.deb` (and `extract` is not `false`),
+rig installs it automatically via `sudo apt-get install -y` (resolving
+dependencies, running maintainer scripts, and registering desktop integration);
+`rig remove` then runs `apt-get remove -y` using the package name recorded from
+the `.deb`.
 
 | Field | Description |
 | --- | --- |
@@ -149,8 +155,9 @@ share these fields (plus their own: `host`/`bpick`/`extract` on `[[repo]]`,
 | `rig update [tool...]` | `u` | Update everything, or just the named tools. Unfiltered runs skip `[[curl]]` tools — their scripts rerun only when named. `-f`/`--force` reinstalls. `-v`/`--verbose` streams every step. `-c`/`--check` only reports which tools have a newer version — read-only, no install; exits 2 when any are outdated (1 on errors). `--self` updates rig itself (binary + bootstrap), no config entry needed. |
 
 | `rig remove <tool...>` | `rm` | Remove a tool's rig-owned files and lock entry. |
-| `rig list` | `ls` | Configured tools, marked installed/not. |
-| `rig edit` | `e` | Open the config file in `$EDITOR`, falling back to `vi`. |
+| `rig list` | `ls` | Configured tools, marked installed/not, with source type and version. |
+| `rig info <tool>` | | Show config and lock details for one tool (source, version, paths, eval cache verdict). |
+| `rig edit` | `e` | Open the config file in `$EDITOR`, falling back to `vi`, then run `rig sync`. |
 | `rig sync [--force]` | `s` | Regenerate `init.zsh` from the config; clones missing plugins. `--force` re-probes every tool's eval cacheability. |
 | `rig doctor` | `d` | Diagnostic checks against config, lock, and shell. |
 | `rig which <command>` | `w` | Resolve a command name to the tool that provides it. |

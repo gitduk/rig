@@ -15,11 +15,17 @@ use crate::sources::node::ResolvedManager;
 pub fn remove(key: &str, tool: &ToolLock, layout: &Layout) -> anyhow::Result<()> {
     if let Some(manager) = &tool.manager {
         uninstall_node_package(tool, manager, layout)?;
-    } else if tool.source.starts_with("apt:") {
+    } else if tool.apt_package.is_some() || tool.source.starts_with("apt:") {
         uninstall_apt_package(key, tool)?;
     }
     for bin in &tool.bins {
-        remove_owned_symlink(Path::new(bin), layout)?;
+        let path = Path::new(bin);
+        if !remove_owned_symlink(path, layout)? && fs::symlink_metadata(path).is_ok() {
+            crate::output::warning!(
+                "{key}: warning: {} lives outside rig's pkg tree and was not removed",
+                path.display()
+            );
+        }
     }
     for completion in &tool.completions {
         remove_owned_symlink(Path::new(completion), layout)?;
@@ -69,14 +75,18 @@ fn uninstall_node_package(tool: &ToolLock, manager: &str, layout: &Layout) -> an
 
 /// An apt package's files are placed by dpkg outside `state_dir` (see
 /// `sources::apt`'s doc comment), so only `apt-get remove` can undo it.
+fn apt_package_name(tool: &ToolLock) -> anyhow::Result<&str> {
+    tool.apt_package
+        .as_deref()
+        .or_else(|| tool.source.strip_prefix("apt:"))
+        .with_context(|| format!("malformed apt source in rig.lock: {}", tool.source))
+}
+
 fn uninstall_apt_package(key: &str, tool: &ToolLock) -> anyhow::Result<()> {
-    let name = tool
-        .source
-        .strip_prefix("apt:")
-        .with_context(|| format!("malformed apt source in rig.lock: {}", tool.source))?;
+    let name = apt_package_name(tool)?;
     eprintln!("{key}: removing via `sudo apt-get remove -y {name}`");
     let status = Command::new("sudo")
-        .args(["apt-get", "remove", "-y", name])
+        .args(["apt-get", "remove", "-y", "--", name])
         .status()
         .with_context(|| format!("failed to run `sudo apt-get remove -y {name}`"))?;
     if !status.success() {
@@ -85,24 +95,30 @@ fn uninstall_apt_package(key: &str, tool: &ToolLock) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn remove_owned_symlink(path: &Path, layout: &Layout) -> anyhow::Result<()> {
+/// Returns `true` when `path` is a symlink whose target resolves inside `state_dir`.
+pub(crate) fn is_owned_symlink(path: &Path, layout: &Layout) -> bool {
     if !path.is_symlink() {
-        return Ok(());
+        return false;
     }
-
-    let target = fs::read_link(path)
-        .with_context(|| format!("failed to read symlink {}", path.display()))?;
+    let Ok(target) = fs::read_link(path) else {
+        return false;
+    };
     let resolved = if target.is_absolute() {
         target
     } else {
         path.parent().unwrap_or(Path::new("/")).join(target)
     };
+    resolved.starts_with(&layout.state_dir)
+}
 
-    if !resolved.starts_with(&layout.state_dir) {
-        return Ok(());
+/// Returns `true` when the symlink pointed into `state_dir` and was removed.
+pub(crate) fn remove_owned_symlink(path: &Path, layout: &Layout) -> anyhow::Result<bool> {
+    if !is_owned_symlink(path, layout) {
+        return Ok(false);
     }
 
-    fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
+    fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -123,10 +139,19 @@ mod tests {
             pkg,
             manager: None,
             root: None,
+            apt_package: None,
             eval_cacheable: None,
             eval_cached_output: None,
             eval_evidence: Vec::new(),
         }
+    }
+
+    #[test]
+    fn apt_package_name_prefers_recorded_field_over_source_prefix() {
+        let mut tool = tool_lock(Vec::new(), None);
+        tool.source = "github:t8y2/dbx".to_string();
+        tool.apt_package = Some("dbx".to_string());
+        assert_eq!(apt_package_name(&tool).expect("apt package"), "dbx");
     }
 
     #[test]

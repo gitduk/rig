@@ -303,14 +303,13 @@ fn check_sudo_in_setup(config: &Config) -> Vec<Finding> {
 }
 
 fn setup_uses_sudo(setup: &SetupSpec) -> bool {
-    let commands: Vec<&str> = match setup {
-        SetupSpec::Single(c) => vec![c.as_str()],
-        SetupSpec::Multiple(cs) => cs.iter().map(String::as_str).collect(),
-        SetupSpec::Split { install, update } => vec![install.as_str(), update.as_str()],
-    };
-    commands
-        .iter()
-        .any(|c| c.split_whitespace().any(|w| w == "sudo"))
+    match setup {
+        SetupSpec::Single(c) => crate::sources::mentions_sudo(c),
+        SetupSpec::Multiple(cs) => cs.iter().any(|c| crate::sources::mentions_sudo(c)),
+        SetupSpec::Split { install, update } => {
+            crate::sources::mentions_sudo(install) || crate::sources::mentions_sudo(update)
+        }
+    }
 }
 
 fn check_dual_node_managers(config: &Config, layout: &Layout) -> Vec<Finding> {

@@ -50,8 +50,8 @@ pub fn render(config: &Config, lock: &Lock, layout: &Layout) -> String {
 
 fn render_fpath(out: &mut String, layout: &Layout) {
     out.push_str(&format!(
-        "fpath=({} $fpath)\n\n",
-        layout.completions_dir.display()
+        "fpath=(\"{}\" $fpath)\n\n",
+        escape_dquoted(&layout.completions_dir.display().to_string())
     ));
 }
 
@@ -144,12 +144,22 @@ fn render_rig_cmd_and_handler(out: &mut String, config: &Config, layout: &Layout
     out.push_str(")\n\n");
 
     out.push_str(&format!(
-        r#"command_not_found_handler() {{
+        r#"if (( ${{+functions[command_not_found_handler]}} )) && [[ $functions[command_not_found_handler] != *RIG_CMD* ]]; then
+  functions -c command_not_found_handler _rig_prev_cnf_handler
+fi
+command_not_found_handler() {{
   local tool="${{RIG_CMD[$1]}}"
   [[ -z "$tool" ]] && tool=$(rig which "$1" 2>/dev/null)
-  [[ -z "$tool" ]] && {{ print -ru2 "zsh: command not found: $1"; return 127 }}
+  if [[ -z "$tool" ]]; then
+    if (( ${{+functions[_rig_prev_cnf_handler]}} )); then
+      _rig_prev_cnf_handler "$@"
+      return $?
+    fi
+    print -ru2 "zsh: command not found: $1"
+    return 127
+  fi
   rig install "$tool" || return 127
-  source {init_zsh}
+  source "{init_zsh}"
   rehash
   command "$@"
 }}
@@ -168,7 +178,7 @@ rig() {{
 }}
 
 "#,
-        init_zsh = layout.init_zsh_path.display()
+        init_zsh = escape_dquoted(&layout.init_zsh_path.display().to_string())
     ));
 }
 
@@ -215,7 +225,11 @@ fn render_lazy_blocks(out: &mut String, config: &Config, lock: &Lock) {
             continue;
         };
         let names = BinSpec::declared_names(common.bin.as_ref(), tool_key(entry.name()));
-        let bound = common.bind.as_deref().and_then(|spec| spec.split_once(':'));
+        let bound = common
+            .bind
+            .as_deref()
+            .and_then(|spec| spec.split_once(':'))
+            .map(|(key_seq, widget)| (quote_bindkey_seq(key_seq), widget));
         if names.is_empty() && bound.is_none() {
             continue;
         }
@@ -248,7 +262,8 @@ fn render_lazy_blocks(out: &mut String, config: &Config, lock: &Lock) {
         // Rebinding on every trigger path (not just the widget one) lets a
         // typed command name fix up `bind`'s key too, whichever fires first.
         let rebind = bound
-            .map(|(key_seq, widget)| format!("  bindkey '{key_seq}' {widget}\n"))
+            .as_ref()
+            .map(|(quoted_seq, widget)| format!("  bindkey {quoted_seq} {widget}\n"))
             .unwrap_or_default();
         for name in &names {
             out.push_str(&format!(
@@ -256,15 +271,42 @@ fn render_lazy_blocks(out: &mut String, config: &Config, lock: &Lock) {
             ));
         }
 
-        if let Some((key_seq, widget)) = bound {
+        if let Some((quoted_seq, widget)) = &bound {
             let widget_fn = format!("_rig_lazy_bind_{ident}");
             out.push_str(&format!(
-                "{widget_fn}() {{\n  {init_fn}\n  bindkey '{key_seq}' {widget}\n  zle {widget}\n}}\n\
+                "{widget_fn}() {{\n  {init_fn}\n{rebind}  zle {widget}\n}}\n\
                  zle -N {widget_fn}\n\
-                 bindkey '{key_seq}' {widget_fn}\n\n"
+                 bindkey {quoted_seq} {widget_fn}\n\n"
             ));
         }
     }
+}
+
+fn quote_bindkey_seq(key_seq: &str) -> String {
+    if let Some(rest) = key_seq
+        .strip_prefix("$'")
+        .and_then(|rest| rest.strip_suffix('\''))
+        && is_valid_ansi_c_body(rest)
+    {
+        key_seq.to_string()
+    } else {
+        format!("'{}'", key_seq.replace('\'', r"'\''"))
+    }
+}
+
+/// True when `body` contains no unescaped single quotes inside `$'...'`.
+fn is_valid_ansi_c_body(body: &str) -> bool {
+    let mut escaped = false;
+    for ch in body.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '\'' {
+            return false;
+        }
+    }
+    !escaped
 }
 
 /// A tool key can contain `@`, `/`, `-` — none valid in a zsh identifier.
@@ -283,7 +325,10 @@ fn render_plugins(out: &mut String, config: &Config, layout: &Layout) {
         out.push_str(&format!("# rig-plugin: {key}\n"));
         let clone_dir = layout.plugins_dir.join(key);
         if let Some(source) = &plugin.source {
-            out.push_str(&format!("source {}\n", clone_dir.join(source).display()));
+            out.push_str(&format!(
+                "source \"{}\"\n",
+                escape_dquoted(&clone_dir.join(source).display().to_string())
+            ));
         }
         if let Some(run) = &plugin.run {
             for line in run.lines() {
@@ -302,7 +347,6 @@ mod tests {
     use crate::lock::ToolLock;
     use std::collections::BTreeMap;
     use std::path::Path;
-    use time::OffsetDateTime;
 
     fn layout() -> Layout {
         Layout::new(Path::new("/home/kaige"), "~/.local")
@@ -547,6 +591,7 @@ mod tests {
         config.repo.push(repo_entry("dandavison/delta", None));
         config.plugin.push(PluginEntry {
             name: "zsh-users/zsh-autosuggestions".to_string(),
+            host: Host::Github,
             description: None,
             source: Some("zsh-autosuggestions.zsh".to_string()),
             run: None,
@@ -589,19 +634,9 @@ mod tests {
 
     fn tool_lock_with_eval(cacheable: Option<bool>, cached_output: Option<String>) -> ToolLock {
         ToolLock {
-            version: "0.0.0".to_string(),
-            source: "github:test/test".to_string(),
-            installed_at: OffsetDateTime::UNIX_EPOCH,
-            bins: vec![],
-            completions: vec![],
-            asset: None,
-            size: None,
-            pkg: None,
-            manager: None,
-            root: None,
             eval_cacheable: cacheable,
             eval_cached_output: cached_output,
-            eval_evidence: vec![],
+            ..crate::lock::test_tool_lock()
         }
     }
 
@@ -610,6 +645,7 @@ mod tests {
         let mut config = Config::default();
         config.plugin.push(PluginEntry {
             name: "zsh-users/zsh-autosuggestions".to_string(),
+            host: Host::Github,
             description: None,
             source: Some("zsh-autosuggestions.zsh".to_string()),
             run: Some(RunSpec::Single("_zsh_autosuggest_start".to_string())),
@@ -638,6 +674,7 @@ mod tests {
         ));
         config.plugin.push(PluginEntry {
             name: "zsh-users/zsh-autosuggestions".to_string(),
+            host: Host::Github,
             description: None,
             source: Some("zsh-autosuggestions.zsh".to_string()),
             run: Some(RunSpec::Single(
@@ -823,6 +860,23 @@ mod tests {
     fn rig_cd_wrapper_without_a_tool_still_changes_directory() {
         let (target, stdout) = run_rig_wrapper("rig cd\npwd");
         assert_eq!(stdout, target.join("one").display().to_string());
+    }
+
+    #[test]
+    fn command_not_found_handler_chains_existing_handler() {
+        let mut config = Config::default();
+        config.repo.push(repo_entry("dandavison/delta", None));
+        let out = render(&config, &Lock::default(), &layout());
+        assert!(out.contains("_rig_prev_cnf_handler"));
+        assert!(out.contains("!= *RIG_CMD*"));
+    }
+
+    #[test]
+    fn quote_bindkey_seq_validates_ansi_c_quoting() {
+        assert_eq!(quote_bindkey_seq(r"$'\C-r'"), r"$'\C-r'");
+        assert_eq!(quote_bindkey_seq(r"$'\''"), r"$'\''");
+        assert_eq!(quote_bindkey_seq(r"$'a'b'"), r"'$'\''a'\''b'\'''");
+        assert_eq!(quote_bindkey_seq("^R"), "'^R'");
     }
 
     #[test]

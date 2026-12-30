@@ -84,6 +84,7 @@ pub fn install(
         pkg: Some(final_dir.display().to_string()),
         manager: None,
         root: None,
+        apt_package: None,
         eval_cacheable,
         eval_cached_output,
         eval_evidence,

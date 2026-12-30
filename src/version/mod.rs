@@ -9,10 +9,10 @@ pub mod npm;
 use anyhow::Context;
 use serde::de::DeserializeOwned;
 
-use crate::sources::USER_AGENT;
+use crate::USER_AGENT;
 
 /// A `[[curl]]` install script exposes no version, so `sources::curl`
-/// records this and the CLI prints nothing in its place.
+/// records this and the CLI displays `"unversioned"`.
 pub const UNVERSIONED: &str = "unversioned";
 
 /// Display only: strips a tag's `v` prefix and shortens a full commit sha.

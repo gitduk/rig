@@ -35,6 +35,7 @@ fi
 # Unconditional sync: the bootstrap stays a thin shell that never needs
 # updating, so every version-dependent decision (config path, staleness)
 # lives in the rig binary. `atomic_write` is idempotent, so a no-op sync
-# costs a few ms of fork, not an init.zsh rewrite.
-[[ -x $RIG_BIN ]] && rig sync &>/dev/null
+# costs a few ms of fork, not an init.zsh rewrite. Keep stderr visible so
+# clone failures or warnings aren't swallowed silently.
+[[ -x $RIG_BIN ]] && "$RIG_BIN" sync >/dev/null
 [[ -f ~/.local/share/rig/init.zsh ]] && source ~/.local/share/rig/init.zsh
